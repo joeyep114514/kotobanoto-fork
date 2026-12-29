@@ -46,6 +46,12 @@ void main() async {
   runApp(ValueListenableBuilder<ThemeMode>(valueListenable:appearance,builder:(_,mode,child)=>MaterialApp(debugShowCheckedModeBanner:false,title:'KotobaNote',themeMode:mode,theme:notebookTheme(Brightness.light),darkTheme:notebookTheme(Brightness.dark),builder:(context,child)=>ValueListenableBuilder<double>(valueListenable:textScale,builder:(_,scale,__)=>MediaQuery(data:MediaQuery.of(context).copyWith(textScaler:TextScaler.linear(scale)),child:child!)),home:Notebook(prefs:prefs))));
 }
 typedef RowData = Map<String, dynamic>;
+Uri _customChatCompletionsUri(String baseUrl){
+  final uri=Uri.parse(baseUrl.trim());
+  var path=uri.path.replaceFirst(RegExp(r'/+$'),'');
+  if(!path.endsWith('/chat/completions'))path+='${path.endsWith('/v1')?'':'/v1'}/chat/completions';
+  return uri.replace(path:path,query:null,fragment:null);
+}
 Color readingColor(BuildContext context)=>Theme.of(context).brightness==Brightness.dark?const Color(0xff78d9cc):const Color(0xff087f78);
 Widget wordTitle(BuildContext context,String word)=>Text(word,style:Theme.of(context).textTheme.titleLarge?.copyWith(color:Theme.of(context).colorScheme.primary,fontWeight:FontWeight.w700));
 Widget wordSubtitle(BuildContext context,RowData r)=>Column(crossAxisAlignment:CrossAxisAlignment.start,children:[
@@ -89,8 +95,8 @@ class _NotebookState extends State<Notebook> {
   final historySearch=TextEditingController();
   Map<String, RowData> rows = {};
   String server = '', token = '';
-  String geminiKey = '', geminiModel = '', aiProvider = 'doubao';
-  static const providers = {'doubao':'豆包 / 火山方舟','deepseek':'DeepSeek','gemini':'Gemini'};
+  String geminiKey = '', geminiModel = '', aiProvider = 'doubao', customBaseUrl = '';
+  static const providers = {'doubao':'豆包 / 火山方舟','deepseek':'DeepSeek','gemini':'Gemini','custom':'自定义（OpenAI 兼容）'};
   bool get aiReady => geminiKey.isNotEmpty || connected;
   int tab = 0;
   bool syncing = false, busy = false;
@@ -101,7 +107,8 @@ class _NotebookState extends State<Notebook> {
     translateSelection=openTranslation;
     analyzeSelection=openAnalysis;
     try{imports.addAll((jsonDecode(widget.prefs.getString('imports')??'[]') as List).whereType<Map>().map((r)=>Map<String,dynamic>.from(r)));}catch(_){}
-    secureStore.read(key:'studyKey').then((v){if(mounted&&v!=null&&v.isNotEmpty)setState((){geminiKey=v;aiProvider=widget.prefs.getString('studyProvider')??'doubao';geminiModel=widget.prefs.getString('studyModel')??'';});}).catchError((Object e){});
+    customBaseUrl=widget.prefs.getString('studyBaseUrl')??'';
+    secureStore.read(key:'studyKey').then((v){if(mounted&&v!=null&&v.isNotEmpty)setState((){geminiKey=v;aiProvider=widget.prefs.getString('studyProvider')??'doubao';geminiModel=widget.prefs.getString('studyModel')??'';customBaseUrl=widget.prefs.getString('studyBaseUrl')??'';});}).catchError((Object e){});
 
     try{final oldHistory=jsonDecode(widget.prefs.getString('lookupHistory')??'[]') as List;history.addAll(oldHistory.whereType<Map>().map((r)=>Map<String,dynamic>.from(r)));}catch(_){} 
     server = widget.prefs.getString('server') ?? '';
@@ -175,9 +182,11 @@ class _NotebookState extends State<Notebook> {
       if(candidates.isEmpty) throw Exception('AI 未返回有效内容');
       output = (candidates.first['content']?['parts'] as List? ?? []).where((p)=>p is Map && p['thought']!=true).map((p)=>p['text']?.toString()??'').join();
     } else {
-      final url = provider == 'deepseek'
-          ? Uri.https('api.deepseek.com','/chat/completions')
-          : Uri.https('ark.cn-beijing.volces.com','/api/v3/chat/completions');
+      final url = provider == 'custom'
+          ? _customChatCompletionsUri(customBaseUrl)
+          : provider == 'deepseek'
+              ? Uri.https('api.deepseek.com','/chat/completions')
+              : Uri.https('ark.cn-beijing.volces.com','/api/v3/chat/completions');
       final content = <Map<String,dynamic>>[{'type':'text','text':prompt}];
       for(final part in parts) {
         if(part.containsKey('inline_data')){
@@ -213,25 +222,27 @@ class _NotebookState extends State<Notebook> {
   }
   Future<void> configureAI() async {
     var selected=aiProvider;
-    final key=TextEditingController(text:geminiKey), model=TextEditingController(text:geminiModel);
+    final key=TextEditingController(text:geminiKey), model=TextEditingController(text:geminiModel), baseUrl=TextEditingController(text:customBaseUrl);
     final ok=await showDialog<bool>(context:context,builder:(c)=>StatefulBuilder(builder:(c,refresh)=>AlertDialog(title:const Text('AI 接口设置'),content:SingleChildScrollView(child:Column(mainAxisSize:MainAxisSize.min,children:[
       DropdownButton<String>(value:selected,isExpanded:true,items:providers.entries.map((e)=>DropdownMenuItem(value:e.key,child:Text(e.value))).toList(),onChanged:(v){if(v==null||v==selected)return;refresh((){selected=v;key.clear();model.text=v=='deepseek'?'deepseek-flash':'';});}),
-      Text(selected=='doubao'?'请在火山方舟开通支持图片的模型，填写模型 ID 或推理接入点 ID。建议开启安心体验模式，避免超额扣费。':selected=='deepseek'?'推荐 deepseek-flash，支持文字及图片，官方 API 按量计费。':'填写账号支持的 Gemini 多模态模型名称，免费额度以平台为准。'),
+      Text(selected=='doubao'?'请在火山方舟开通支持图片的模型，填写模型 ID 或推理接入点 ID。建议开启安心体验模式，避免超额扣费。':selected=='deepseek'?'推荐 deepseek-flash，支持文字及图片，官方 API 按量计费。':selected=='gemini'?'填写账号支持的 Gemini 多模态模型名称，免费额度以平台为准。':'填写 OpenAI 兼容服务的 HTTPS API 根地址（可带 /v1）、模型名称和密钥。'),
+      if(selected=='custom')TextField(controller:baseUrl,keyboardType:TextInputType.url,decoration:const InputDecoration(labelText:'API Base URL',hintText:'https://api.example.com/v1')),
       const SizedBox(height:8),
-      const Text('图片和文本会发送到所选服务商，请勿上传敏感资料。密钥保存在设备安全存储中，不参与同步。留空则使用自有后端。不会自动切换服务商。'),
+      const Text('图片和文本会发送到所选服务商，请勿上传敏感资料。密钥保存在设备安全存储中，不参与同步。留空则使用自有后端。不会自动切换服务商。自定义服务需兼容 OpenAI Chat Completions。'),
       TextField(controller:key,obscureText:true,decoration:const InputDecoration(labelText:'API Key')),
-      TextField(controller:model,decoration:InputDecoration(labelText:'模型或接入点 ID',hintText:selected=='deepseek'?'deepseek-flash':selected=='doubao'?'填写方舟控制台提供的 ID':'填写 Gemini 模型名称'))
+      TextField(controller:model,decoration:InputDecoration(labelText:'模型或接入点 ID',hintText:selected=='deepseek'?'deepseek-flash':selected=='doubao'?'填写方舟控制台提供的 ID':selected=='custom'?'例如 gpt-4o-mini':'填写 Gemini 模型名称'))
     ])),actions:[TextButton(onPressed:()=>Navigator.pop(c,false),child:const Text('取消')),FilledButton(onPressed:()=>Navigator.pop(c,true),child:const Text('保存并测试'))])));
-    final k=key.text.trim(), m=model.text.trim(); key.dispose();model.dispose();
+    final k=key.text.trim(), m=model.text.trim(), b=baseUrl.text.trim(); key.dispose();model.dispose();baseUrl.dispose();
     if(ok!=true || !mounted)return;
-    if(k.isNotEmpty && !RegExp(r'^[a-zA-Z0-9._-]+$').hasMatch(m)){notify('请输入有效的模型名称或接入点 ID');return;}
-    final oldProvider=aiProvider, oldKey=geminiKey, oldModel=geminiModel;
-    setState((){aiProvider=selected;geminiKey=k;geminiModel=m;});
-    if(k.isEmpty){try{await secureStore.delete(key:'studyKey');}catch(_){}notify('已切换为自有后端');return;}
-    try{final result=await gemini('/test',{});if(result['ok']!=true)throw Exception('测试响应异常');await secureStore.write(key:'studyKey',value:k);await widget.prefs.setString('studyProvider',selected);await widget.prefs.setString('studyModel',m);notify('AI 文本接口连接成功，图片功能请另行测试');}catch(e){if(mounted)setState((){aiProvider=oldProvider;geminiKey=oldKey;geminiModel=oldModel;});notify('测试失败，已保留原配置：'+e.toString());}
+    if(k.isNotEmpty && m.isEmpty){notify('请输入模型名称');return;}
+    if(selected=='custom'&&k.isNotEmpty){final uri=Uri.tryParse(b);if(uri==null||uri.scheme!='https'||uri.host.isEmpty||uri.userInfo.isNotEmpty||uri.hasQuery||uri.hasFragment){notify('自定义 API Base URL 必须是有效的 HTTPS 地址，不能包含账号、查询参数或片段');return;}}
+    final oldProvider=aiProvider, oldKey=geminiKey, oldModel=geminiModel, oldBaseUrl=customBaseUrl;
+    setState((){aiProvider=selected;geminiKey=k;geminiModel=m;customBaseUrl=b;});
+    if(k.isEmpty){try{await secureStore.delete(key:'studyKey');}catch(_){}await widget.prefs.setString('studyProvider',selected);await widget.prefs.setString('studyModel',m);await widget.prefs.setString('studyBaseUrl',b);notify('已切换为自有后端');return;}
+    try{final result=await gemini('/test',{});if(result['ok']!=true)throw Exception('测试响应异常');await secureStore.write(key:'studyKey',value:k);await widget.prefs.setString('studyProvider',selected);await widget.prefs.setString('studyModel',m);await widget.prefs.setString('studyBaseUrl',b);notify('AI 文本接口连接成功，图片功能请另行测试');}catch(e){if(mounted)setState((){aiProvider=oldProvider;geminiKey=oldKey;geminiModel=oldModel;customBaseUrl=oldBaseUrl;});notify('测试失败，已保留原配置：'+e.toString());}
   }
   Future<dynamic> api(String path, RowData payload) async {
-    if(geminiKey.isNotEmpty && (path=='/ocr'||path=='/analyze'||path=='/examples')) return gemini(path,payload);
+    if(geminiKey.isNotEmpty && (aiProvider=='custom'||path=='/ocr'||path=='/analyze'||path=='/examples')) return gemini(path,payload);
     if (!connected) throw Exception('请先配置云端地址和同步密钥');
     final res = await http.post(Uri.parse(server.replaceFirst(RegExp(r"/+$"), "")+path),headers:{'Authorization':'Bearer '+token,'Content-Type':'application/json'},body:jsonEncode(payload)).timeout(const Duration(seconds:210));
     if(res.statusCode!=200) throw Exception('服务返回 '+res.statusCode.toString());
